@@ -22,6 +22,9 @@ on:
         description: "Solo mandar una alarma de prueba al celular"
         type: boolean
         default: false
+      cargando_min:
+        description: "Ya estás cargando: minutos hasta avisarte que terminó (0 = vigilar normal)"
+        default: "0"
 
 concurrency:
   group: aviso-ute
@@ -40,6 +43,7 @@ jobs:
           HORAS: ${{ inputs.horas }}
           POSPONER_MIN: ${{ inputs.posponer_min }}
           PRUEBA: ${{ inputs.prueba }}
+          CARGANDO_MIN: ${{ inputs.cargando_min }}
         run: |
           cat > aviso.mjs <<'EOF'
           // Aviso de cargador libre (UTE Mueve) -> alarma en el celular vía ntfy.
@@ -53,6 +57,7 @@ jobs:
           const HORAS = Number(process.env.HORAS) || 4;
           const POSPONER = (Number(process.env.POSPONER_MIN) || 10) * 60_000;
           const PRUEBA = process.env.PRUEBA === 'true';
+          const CARGANDO = Math.min(Number(process.env.CARGANDO_MIN) || 0, 350);
           const CADA = 60_000;            // revisa cada 1 minuto
           const MAX_ALARMAS = 30;         // tope de repeticiones sin respuesta
           const FIN = Date.now() + Math.min(HORAS, 5.8) * 3_600_000;
@@ -65,13 +70,13 @@ jobs:
           const hora = () => new Date().toLocaleTimeString('es-UY', { timeZone: 'America/Montevideo', hour: '2-digit', minute: '2-digit' });
 
           // ---------- ntfy ----------
-          const botones = (alarma) => [
-            { action: 'http', label: alarma ? '✅ Ya estoy cargando' : '✖ Cancelar aviso', url: `${NTFY}/${CTRL}`, method: 'POST', body: 'stop', clear: true },
+          const botones = (alarma, okLabel) => [
+            { action: 'http', label: okLabel || (alarma ? '✅ Ya estoy cargando' : '✖ Cancelar aviso'), url: `${NTFY}/${CTRL}`, method: 'POST', body: 'stop', clear: true },
             ...(alarma ? [{ action: 'http', label: `⏰ Posponer ${POSPONER / 60000} min`, url: `${NTFY}/${CTRL}`, method: 'POST', body: 'snooze', clear: true }] : []),
           ];
-          async function avisar({ title, message, priority = 3, tags = [], alarma = false, acciones = true }) {
+          async function avisar({ title, message, priority = 3, tags = [], alarma = false, acciones = true, okLabel }) {
             const body = { topic: TOPIC, title, message, priority, tags };
-            if (acciones) body.actions = botones(alarma);
+            if (acciones) body.actions = botones(alarma, okLabel);
             try { await fetch(NTFY, { method: 'POST', body: JSON.stringify(body) }); }
             catch (e) { console.error('ntfy:', e.message); }
           }
@@ -134,12 +139,44 @@ jobs:
             return { nombre: s.name, cuantos: cons.length || 1 };
           }
 
+          // ---------- temporizador de carga ----------
+          async function temporizador() {
+            const horaFin = new Date(Date.now() + CARGANDO * 60_000).toLocaleTimeString('es-UY', { timeZone: 'America/Montevideo', hour: '2-digit', minute: '2-digit' });
+            console.log(`Cargando ${CARGANDO} min, aviso ~${horaFin}`);
+            await avisar({ title: '⏱️ Cargando', message: `Te aviso a las ${horaFin} (en ${CARGANDO} min) que terminó la carga. Podés cerrar esto.`, priority: 2, tags: ['hourglass'] });
+            let objetivo = Date.now() + CARGANDO * 60_000, alarmas = 0;
+            while (true) {
+              const cmds = await ordenes();
+              if (cmds.includes('stop')) {
+                await avisar({ title: '👍 Temporizador apagado', message: alarmas ? '¡Dale!' : 'Cancelaste el temporizador.', priority: 2, acciones: false });
+                return;
+              }
+              if (cmds.includes('snooze') && alarmas > 0) {
+                objetivo = Date.now() + POSPONER; alarmas = 0;
+                console.log(`${hora()} carga pospuesta`);
+              }
+              if (Date.now() >= objetivo) {
+                if (alarmas >= MAX_ALARMAS) {
+                  await avisar({ title: '😴 Apagué la alarma', message: 'No hubo respuesta en 30 minutos.', priority: 3, acciones: false });
+                  return;
+                }
+                alarmas++;
+                console.log(`${hora()} fin de carga, alarma #${alarmas}`);
+                await avisar({ title: '🔋 ¡Terminó tu carga!', message: `Pasaron los ${CARGANDO} min (${hora()}). Andá a liberar el cargador. Tocá "Listo" para apagar.`, priority: 5, tags: ['rotating_light', 'battery'], alarma: true, okLabel: '✅ Listo, lo saqué' });
+                await sleep(CADA);
+              } else {
+                await sleep(15_000);
+              }
+            }
+          }
+
           // ---------- flujo ----------
           async function main() {
             if (PRUEBA) {
               await avisar({ title: '🔔 Prueba de alarma', message: 'Si escuchaste esto, el aviso del cargador está listo.', priority: 5, tags: ['electric_plug'], alarma: true });
               console.log('Prueba enviada'); return;
             }
+            if (CARGANDO > 0) { return temporizador(); }
             // Validar que la estación exista
             const todas = (await estaciones(false)).filter(coincide);
             if (!todas.length) {
