@@ -77,6 +77,12 @@
     </section>
 
     <section class="card">
+      <p class="lbl">Ya estoy cargando</p>
+      <div class="row"><input id="min" type="number" inputmode="numeric" min="1" max="350" placeholder="minutos (ej: 45)"><button class="btn2" id="timer">⏱️ Avisame al terminar</button></div>
+      <div class="msg" id="timerMsg"></div>
+    </section>
+
+    <section class="card">
       <p class="lbl">Mis cargadores</p>
       <div id="list"></div>
       <div class="msg" id="msg"></div>
@@ -222,12 +228,12 @@ async function revisar(){
     if (activo){
       const u = store.get('ultima', {});
       s.classList.add('show');
-      $('statusTxt').innerHTML = `<span class="dot"></span>Vigilando <b></b>`;
-      $('statusTxt').querySelector('b').textContent = u.prueba ? 'prueba de alarma' : (u.estacion || 'tu cargador');
+      $('statusTxt').innerHTML = `<span class="dot"></span>${u.timer ? 'Temporizador' : 'Vigilando'} <b></b>`;
+      $('statusTxt').querySelector('b').textContent = u.timer ? `${u.timer} min` : (u.prueba ? 'prueba de alarma' : (u.estacion || 'tu cargador'));
       $('stop').onclick = async () => {
         $('stop').disabled = true;
         try{ await gh(`/runs/${activo.id}/cancel`, { method: 'POST' }); $('statusTxt').textContent = 'Cancelado.'; }
-        catch(e){ $('statusTxt').textContent = '⚠️ ' + e.message; }
+        catch(e){ $('statusTxt').textContent = /\b409\b/.test(e.message) ? 'Ya estaba apagado.' : '⚠️ ' + e.message; }
         finally{ $('stop').disabled = false; setTimeout(revisar, 4000); }
       };
       pollTimer = setTimeout(revisar, 20000);
@@ -258,6 +264,22 @@ $('add').onclick = () => {
   estaciones.push(n); store.set('estaciones', estaciones); $('nuevo').value = ''; render();
 };
 $('test').onclick = (e) => lanzar(estaciones[0], true, e.target);
+async function lanzarTimer(min, btn){
+  const msg = $('timerMsg'); msg.textContent = 'Enviando…';
+  if (btn) btn.disabled = true;
+  try{
+    await gh('/workflows/aviso.yml/dispatches', { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { estacion: estaciones[0], conector, horas: String(horas), posponer_min: '10', prueba: 'false', cargando_min: String(min) } }) });
+    msg.textContent = `✅ Listo. Te aviso en ${min} min y ya podés cerrar esto.`;
+    store.set('ultima', { estacion: 'tu carga', desde: Date.now(), timer: min });
+    setTimeout(revisar, 6000);
+  }catch(e){ msg.textContent = '⚠️ ' + e.message; }
+  finally{ if (btn) btn.disabled = false; }
+}
+$('timer').onclick = (e) => {
+  const m = parseInt($('min').value, 10);
+  if (!m || m < 1){ $('timerMsg').textContent = 'Poné los minutos.'; return; }
+  lanzarTimer(Math.min(m, 350), e.target);
+};
 $('reset').onclick = () => { store.del('token'); arrancar(); };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && token()){ revisar(); refrescarEstados(); } });
 arrancar();
